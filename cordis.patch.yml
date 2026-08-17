@@ -1,0 +1,13 @@
+# dsh-skill-market bundle patch
+# Registers the node half (index.js) with the host cordis runtime.
+# The browser half is picked up automatically via dsh.client.inject in package.json.
+- insert:
+    - id: skill-market
+      name: dsh-skill-market
+      config:
+        # Skill install directory. Defaults to ~/.dsh/skills when omitted.
+        installDir: /root/.dsh/skills
+        # Optional GitHub token to lift rate limits (search without token is
+        # limited to 10 req/min). Read from config.githubToken, or from the
+        # file at config.githubTokenFile, or from process.env.GITHUB_TOKEN.
+        githubTokenFile: /opt/dsh-work/gh-token
