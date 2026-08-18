@@ -116,10 +116,19 @@ async function ghJson(url, signal) {
   return res.json()
 }
 
+const SEARCH_CACHE_TTL = 5 * 60 * 1000
+const SEARCH_MAX = 100
+/** In-memory merged-result cache so paging does not re-hit the GitHub API. */
+const searchCache = new Map()
+
 /** Search repos that plausibly host skills. Priority: code search for SKILL.md (token),
- *  dsh-skill topic repos, then generic keyword repos. Results carry a `hasSkill` flag. */
-async function searchRepos(query, limit) {
+ *  dsh-skill topic repos, then generic keyword repos. Results carry a `hasSkill` flag.
+ *  Merges up to SEARCH_MAX results and caches them for SEARCH_CACHE_TTL. */
+async function searchRepos(query) {
   const q = String(query || '').trim()
+  const hit = searchCache.get(q)
+  if (hit && Date.now() - hit.ts < SEARCH_CACHE_TTL) return hit.items
+
   const seen = new Map()
   const add = (items, hasSkill) => {
     for (const it of items || []) {
@@ -145,7 +154,7 @@ async function searchRepos(query, limit) {
     if (_token) {
       const cq = q ? `filename:SKILL.md ${q}` : 'filename:SKILL.md'
       try {
-        const url = `${GH_API}/search/code?q=${encodeURIComponent(cq)}&per_page=${limit}`
+        const url = `${GH_API}/search/code?q=${encodeURIComponent(cq)}&per_page=${SEARCH_MAX}`
         const data = await ghJson(url, ctrl.signal)
         for (const item of data.items || []) {
           const r = item.repository
@@ -156,23 +165,24 @@ async function searchRepos(query, limit) {
     // 2) topic repos
     const topicQ = q ? `${q} topic:dsh-skill` : 'topic:dsh-skill'
     try {
-      const url = `${GH_API}/search/repositories?q=${encodeURIComponent(topicQ)}&sort=stars&order=desc&per_page=${limit}`
+      const url = `${GH_API}/search/repositories?q=${encodeURIComponent(topicQ)}&sort=stars&order=desc&per_page=${SEARCH_MAX}`
       const data = await ghJson(url, ctrl.signal)
       add(data.items, true)
     } catch { /* fall through */ }
     // 3) generic keyword fallback (also when a query is given and topic hits are few)
     const genQ = q || 'skill in:name,description,readme'
     try {
-      const url = `${GH_API}/search/repositories?q=${encodeURIComponent(genQ)}&sort=stars&order=desc&per_page=${limit}`
+      const url = `${GH_API}/search/repositories?q=${encodeURIComponent(genQ)}&sort=stars&order=desc&per_page=${SEARCH_MAX}`
       const data = await ghJson(url, ctrl.signal)
       add(data.items, false)
     } catch { /* fall through */ }
   } finally {
     clearTimeout(timer)
   }
-  const items = [...seen.values()].slice(0, limit)
+  const items = [...seen.values()].slice(0, SEARCH_MAX)
   // skill-first ordering: code-search/topic hits above generic hits, then by stars
   items.sort((a, b) => (b.hasSkill - a.hasSkill) || (b.stars - a.stars))
+  searchCache.set(q, { ts: Date.now(), items })
   return items
 }
 
@@ -319,28 +329,74 @@ function uninstallSkill(installDir, name) {
 
 /* ---------------- HTTP ---------------- */
 
+const REPO_NAME_RE = /^[A-Za-z0-9_.-]+$/
+
+/**
+ * Accept a full GitHub URL (https://github.com/owner/repo[/tree/...]) or a
+ * bare "owner/repo" string. Returns { owner, repo } or null when invalid.
+ */
+function parseRepoInput(input) {
+  const s = String(input || '').trim()
+  if (!s) return null
+  let path = s
+  try {
+    const u = new URL(s)
+    if (u.protocol && !/^https?:$/.test(u.protocol)) return null
+    if (u.hostname && u.hostname !== 'github.com') return null
+    if (u.hostname) path = u.pathname
+  } catch { /* not a URL — treat as owner/repo */ }
+  const parts = path.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+  if (parts.length < 2) return null
+  const [owner, repo] = parts
+  if (!REPO_NAME_RE.test(owner) || !REPO_NAME_RE.test(repo)) return null
+  return { owner, repo }
+}
+
+/** Parse `url` first, then fall back to owner/repo params (GET) or fields (POST). */
+function resolveRepoInput({ url, owner, repo }) {
+  const parsed = parseRepoInput(url)
+  if (parsed) return parsed
+  if (owner && repo && REPO_NAME_RE.test(owner) && REPO_NAME_RE.test(repo)) return { owner, repo }
+  return null
+}
+
 async function handleApi(installDir, req, res) {
   const url = new URL(req.url, 'http://localhost')
   try {
     if (req.method === 'GET' && url.pathname === '/skill-market/api/search') {
-      const items = await searchRepos(url.searchParams.get('q') || '', 20)
-      return sendJson(res, 200, { ok: true, items })
+      const q = url.searchParams.get('q') || ''
+      const perPage = Math.min(Math.max(parseInt(url.searchParams.get('perPage') || '10', 10) || 10, 1), 50)
+      const page = Math.max(parseInt(url.searchParams.get('page') || '1', 10) || 1, 1)
+      const all = await searchRepos(q)
+      const total = all.length
+      const totalPages = Math.max(1, Math.ceil(total / perPage))
+      const start = (page - 1) * perPage
+      return sendJson(res, 200, {
+        ok: true,
+        items: all.slice(start, start + perPage),
+        page, perPage, total, totalPages,
+      })
     }
     if (req.method === 'GET' && url.pathname === '/skill-market/api/repo') {
-      const owner = url.searchParams.get('owner')
-      const repo = url.searchParams.get('repo')
-      if (!owner || !repo) return sendJson(res, 400, { ok: false, message: 'owner/repo 必填' })
-      const info = await inspectRepo(owner, repo)
+      const parsed = resolveRepoInput({
+        url: url.searchParams.get('url'),
+        owner: url.searchParams.get('owner'),
+        repo: url.searchParams.get('repo'),
+      })
+      if (!parsed) return sendJson(res, 400, { ok: false, message: '需要有效的 GitHub 仓库地址（https://github.com/owner/repo 或 owner/repo）' })
+      const info = await inspectRepo(parsed.owner, parsed.repo)
       return sendJson(res, 200, { ok: true, ...info })
     }
     if (req.method === 'POST' && url.pathname === '/skill-market/api/install') {
       if (!sameOrigin(req)) return sendJson(res, 403, { ok: false, message: 'untrusted origin' })
       const body = await readBody(req)
-      if (!body || !body.owner || !body.repo) return sendJson(res, 400, { ok: false, message: 'owner/repo 必填' })
-      if (!/^[A-Za-z0-9_.-]+$/.test(body.owner) || !/^[A-Za-z0-9_.-]+$/.test(body.repo)) {
-        return sendJson(res, 400, { ok: false, message: '非法的仓库名' })
-      }
-      const result = await installRepo({ owner: body.owner, repo: body.repo, ref: body.ref, installDir })
+      const parsed = resolveRepoInput({
+        url: body?.url,
+        owner: body?.owner,
+        repo: body?.repo,
+      })
+      if (!parsed) return sendJson(res, 400, { ok: false, message: '需要有效的 GitHub 仓库地址（https://github.com/owner/repo 或 owner/repo）' })
+      const result = await installRepo({ owner: parsed.owner, repo: parsed.repo, ref: body?.ref, installDir })
       return sendJson(res, 200, { ok: true, ...result })
     }
     if (req.method === 'GET' && url.pathname === '/skill-market/api/installed') {
